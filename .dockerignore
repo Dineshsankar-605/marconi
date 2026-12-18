@@ -1,0 +1,13 @@
+# Never bake secrets or local state into the image; each container generates its own.
+key.pem
+cert.pem
+offline_cache.db
+server.log
+.env
+__pycache__/
+*.pyc
+.git/
+.pytest_cache/
+.hypothesis/
+tests/
+.kiro/

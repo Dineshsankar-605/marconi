@@ -1,0 +1,16 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "verify-protocol-on-save",
+      "trigger": "PostFileSave",
+      "description": "Runs pytest and Hypothesis property-based tests on save to enforce RFC 1436 framing, ASCII purity, and verified offline pack safety.",
+      "matcher": "(^|[\\\\/])(server|client|seed_cache|demo)\\.py$|(^|[\\\\/])tests[\\\\/][^\\\\/]+\\.py$",
+      "action": {
+        "type": "command",
+        "command": "python -m pytest -v",
+        "timeout": 180
+      }
+    }
+  ]
+}
