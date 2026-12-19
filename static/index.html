@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="A low-bandwidth search engine: Gemini protocol plus Gemini AI, raced live against standard HTTPS on a simulated 2G link.">
+  <title>Gemini 2G Search</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Gemini 2G Search</h1>
+        <p class="tagline">Gemini protocol + Gemini AI, raced against standard HTTPS on a simulated slow link.</p>
+      </div>
+      <div class="health" id="health" role="status" aria-live="polite">
+        <span class="dot" id="health-dot" aria-hidden="true"></span>
+        <span id="health-text">Checking server…</span>
+        <span class="telemetry" id="health-tls"></span>
+      </div>
+    </header>
+
+    <div class="search-block">
+      <form class="search" id="search-form" role="search" novalidate>
+        <input id="q" name="q" type="search" maxlength="300" autocomplete="off" spellcheck="false"
+               aria-label="Search query" aria-describedby="form-hint" placeholder="Ask anything, e.g. why is the sky blue">
+        <button type="submit" class="btn-primary">Race</button>
+        <button type="button" class="btn-ghost" id="stop" disabled>Stop</button>
+      </form>
+      <p class="hint" id="form-hint" aria-live="polite">Press / to search, Enter to race, Esc to clear.</p>
+    </div>
+
+    <section class="controls" aria-label="Race options">
+      <div class="control-group">
+        <h2 class="label" id="showcase-title">Showcase</h2>
+        <div class="chips" id="pills" aria-labelledby="showcase-title"></div>
+      </div>
+      <div class="control-group">
+        <h2 class="label" id="link-title">Link speed</h2>
+        <div class="segmented" role="radiogroup" aria-labelledby="link-title" id="profiles">
+          <label><input type="radio" name="profile" value="wifi"><span>Wi-Fi</span></label>
+          <label><input type="radio" name="profile" value="gprs_40k"><span>40k 2G</span></label>
+          <label><input type="radio" name="profile" value="gsm_9k6" checked><span>9.6k</span></label>
+          <label><input type="radio" name="profile" value="ultra_2k4"><span>2.4k</span></label>
+          <label><input type="radio" name="profile" value="offline"><span>Offline</span></label>
+        </div>
+      </div>
+    </section>
+
+    <section class="summary" id="summary" aria-live="polite" aria-label="Race summary">
+      <div class="summary-grid">
+        <div class="summary-item"><span class="label">Winner</span><span class="summary-value" id="sum-winner">–</span></div>
+        <div class="summary-item"><span class="label">Speedup</span><span class="summary-value telemetry" id="sum-speedup">–</span></div>
+        <div class="summary-item"><span class="label">HTTPS time</span><span class="summary-value telemetry" id="sum-https">–</span></div>
+        <div class="summary-item"><span class="label">Gemini time</span><span class="summary-value telemetry" id="sum-gemini">–</span></div>
+        <div class="summary-item"><span class="label">Data saved</span><span class="summary-value telemetry saved is-empty" id="sum-saved">–</span></div>
+      </div>
+      <div class="payload" aria-label="Payload size comparison">
+        <span class="label payload-title">Payload size</span>
+        <div class="payload-row">
+          <span class="payload-name">HTTPS</span>
+          <div class="payload-track"><div class="payload-fill is-https" id="pay-https-bar"></div></div>
+          <span class="payload-value telemetry" id="pay-https">–</span>
+        </div>
+        <div class="payload-row">
+          <span class="payload-name">Gemini</span>
+          <div class="payload-track"><div class="payload-fill is-gemini" id="pay-gemini-bar"></div></div>
+          <span class="payload-value telemetry" id="pay-gemini">–</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="race" aria-label="Race results">
+      <article class="card" id="card-https" data-side="https">
+        <header class="card-head">
+          <h2>Standard HTTPS</h2>
+          <span class="chip" data-role="chip">Idle</span>
+        </header>
+        <dl class="telemetry stats">
+          <div><dt>bytes</dt><dd data-role="bytes">0 B</dd></div>
+          <div><dt>total</dt><dd data-role="elapsed">–</dd></div>
+          <div><dt>TTFB</dt><dd data-role="ttfb">–</dd></div>
+          <div><dt>wire time</dt><dd data-role="wire-time">–</dd></div>
+        </dl>
+        <div class="bar" data-role="track" role="progressbar" aria-label="HTTPS transfer completion"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="bar-fill" data-role="bar"></div>
+        </div>
+        <div class="card-body">
+          <p class="url" data-role="url">Fetches a real Wikipedia search page.</p>
+          <dl class="facts">
+            <div><dt>headers</dt><dd class="telemetry" data-role="f-headers">–</dd></div>
+            <div><dt>body on wire</dt><dd class="telemetry" data-role="f-body">–</dd></div>
+            <div><dt>decompressed</dt><dd class="telemetry" data-role="f-inflated">–</dd></div>
+            <div><dt>encoding</dt><dd class="telemetry" data-role="f-encoding">–</dd></div>
+            <div><dt>redirects</dt><dd class="telemetry" data-role="f-redirects">–</dd></div>
+            <div><dt>page</dt><dd data-role="f-page">–</dd></div>
+          </dl>
+          <div class="preview-head">
+            <span class="label">Raw HTML head</span>
+            <span class="meta" data-role="preview-note">first 450 bytes</span>
+          </div>
+          <pre class="wire preview" data-role="preview" tabindex="0" aria-label="First bytes of the HTML response">Run a race to see the markup HTTPS sends before any content.</pre>
+          <p class="note">HTML document only. A browser would also fetch CSS, JS, fonts and images.</p>
+        </div>
+      </article>
+
+      <article class="card" id="card-gemini" data-side="gemini">
+        <header class="card-head">
+          <h2>Gemini Protocol + Gemini AI</h2>
+          <span class="chip" data-role="chip">Idle</span>
+        </header>
+        <dl class="telemetry stats">
+          <div><dt>bytes</dt><dd data-role="bytes">0 B</dd></div>
+          <div><dt>total</dt><dd data-role="elapsed">–</dd></div>
+          <div><dt>TTFB</dt><dd data-role="ttfb">–</dd></div>
+          <div><dt>wire time</dt><dd data-role="wire-time">–</dd></div>
+        </dl>
+        <div class="bar" data-role="track" role="progressbar" aria-label="Gemini transfer completion"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="bar-fill" data-role="bar"></div>
+        </div>
+        <div class="card-body">
+          <div class="answer-tools">
+            <span class="meta">source <span class="source" data-role="source">–</span></span>
+            <div class="toggle" role="group" aria-label="Answer view">
+              <button type="button" class="toggle-btn" id="view-formatted" aria-pressed="true">Formatted Gemtext</button>
+              <button type="button" class="toggle-btn" id="view-raw" aria-pressed="false">Raw Gemini Wire</button>
+            </div>
+            <button type="button" class="btn-small" id="copy" disabled>Copy</button>
+          </div>
+          <div class="viewport">
+            <div class="answer" data-role="answer" aria-live="polite" tabindex="0">
+              <p class="placeholder">The Gemtext answer appears here.</p>
+            </div>
+            <pre class="wire is-muted" data-role="wire" tabindex="0" hidden>The raw response (status line + Gemtext) appears here.</pre>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <footer class="foot">
+      <p>Both sides make real requests through their own token-bucket throttle with the selected link's round-trip time added: HTTPS fetches a live Wikipedia search page, Gemini makes a TLS 1.3 request to the local server on port 1965. Wire time runs from the first byte to the last, and TLS overhead is not counted on either side.</p>
+    </footer>
+  </div>
+</body>
+</html>

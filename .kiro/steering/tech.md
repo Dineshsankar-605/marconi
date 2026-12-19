@@ -13,6 +13,7 @@
 | `fastapi` | `from fastapi import FastAPI` | HTTP API, SSE streaming, static file serving (`web_app.py`) |
 | `uvicorn` | `uvicorn` | ASGI server (`web_app.py`) |
 | `httpx` | `import httpx` | Async live HTTPS fetching for the 2G comparison race (`web_app.py`) |
+| `python-dotenv` | `from dotenv import load_dotenv` | Loads a local `.env` (if present) at `web_app.py` startup; never used in Docker (`.env` is not copied) |
 
 Standard library covers the rest: `socket`, `ssl`, `threading`, `asyncio`, `sqlite3` (with FTS5), `urllib.parse`, `time`, `re`, and `json`.
 
@@ -64,7 +65,7 @@ docker build -t gemini-2g-search .; docker run --rm -p 8000:8000 -e PORT=8000 -e
 - If a protocol or cache-integrity test fails, fix the implementation—do not weaken the test.
 
 ## UI/UX & coding conventions
-- **Minimal modern UI:** Clean neutral palette (`#fafafa` / `#ffffff` surfaces, `#111827` text, `#e5e7eb` 1px borders, optional dark mode toggle). No phosphor green, CRT scanlines, or retro terminal borders. Use system sans-serif (`Inter`, system-ui) for prose and monospace only for byte counts, latency, and raw Gemini wire output.
-- **SQL safety:** Always use parameterized SQL (`?` placeholders) and `with sqlite3.connect(db_path)`.
+- **Carbon & Industrial Amber UI:** Dark matte palette only: canvas `#0C0A09`, cards/inputs `#1C1917`, 1px borders `#292524`, primary text `#FAFAF9`, muted text `#A8A29E`. Amber `#F59E0B` for accents, focus rings, the active link profile, the primary button, and the in-flight Gemini bar. Emerald `#10B981` only for a Gemini win, cache hits (`seed_pack`/`cache_hit` badges), and `% data saved`. Red `#EF4444` only for the in-flight HTTPS bar and HTTPS timeouts/no-carrier/fetch failures. No phosphor green, CRT scanlines, glow, or retro terminal borders. System sans-serif (`Inter`, system-ui) for prose; monospace only for telemetry (bytes, timers, TTFB, rates) and the Raw Gemini Wire view.
+- **SQL safety:** Only `cache.py` issues SQL. Always use parameterized SQL (`?` placeholders) through `cache._connect()`, which commits or rolls back and always closes the connection (`with sqlite3.connect(...)` alone does not close).
 - **Streaming SSE:** Use `text/event-stream` with `Cache-Control: no-cache` and `X-Accel-Buffering: no` headers so Render's reverse proxy flushes chunks immediately.
 - **Server logging:** Keep step-tagged logs (`[*]`, `[1/3]`...) with `flush=True`.

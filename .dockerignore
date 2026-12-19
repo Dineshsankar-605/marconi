@@ -2,8 +2,17 @@
 key.pem
 cert.pem
 offline_cache.db
+offline_cache.db-wal
+offline_cache.db-shm
+offline_cache.legacy-*.db
 server.log
 .env
+.env.*
+*.pem
+*.log
+.venv/
+venv/
+env/
 __pycache__/
 *.pyc
 .git/

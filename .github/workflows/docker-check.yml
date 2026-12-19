@@ -1,0 +1,50 @@
+# Build the production image and run the full test suite inside it on Linux.
+# No GEMINI_API_KEY is provided, and the test suite blocks non-loopback network
+# access, so CI never calls the Gemini API.
+name: docker-check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image from Dockerfile
+        run: docker build -t gemini-2g-search:ci .
+
+      # The image excludes tests/ (.dockerignore), so mount them read-only and install
+      # the pinned dev tools for the non-root app user (UID 1000) inside the container.
+      - name: Run test suite in the Linux container
+        run: |
+          docker run --rm \
+            -v "$PWD/tests:/app/tests:ro" \
+            gemini-2g-search:ci \
+            sh -c "pip install --user --no-cache-dir --no-warn-script-location -r requirements-dev.txt \
+                   && python -m pytest -v -W error -p no:cacheprovider"
+
+      # Boot the real CMD on a non-default $PORT and check that both servers come up.
+      - name: Smoke test the container on a dynamic PORT
+        run: |
+          docker run -d --name smoke -e PORT=10000 -p 10000:10000 gemini-2g-search:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:10000/api/health -o health.json; then break; fi
+            sleep 1
+          done
+          cat health.json
+          grep -q '"status":"ok"' health.json
+          grep -q '"tls_version":"TLSv1.3"' health.json
+          docker stop -t 15 smoke
+          test "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = "0"
+          docker logs smoke 2>&1 | grep -q "Gemini server stopped"
+
+      - name: Container logs on failure
+        if: failure()
+        run: docker logs smoke 2>&1 || true

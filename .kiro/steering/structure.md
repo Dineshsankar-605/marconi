@@ -9,12 +9,12 @@ seed_cache.py           Rebuilds/seeds offline_cache.db with curated general-kno
 web_app.py              FastAPI + Uvicorn backend: starts/monitors server.py, serves static/, exposes /api/health, /api/search, /api/race (SSE)
 static/
   index.html            Minimal, modern single-page UI (search bar, showcase pills, split-screen 2G race, formatted vs. raw wire toggle)
-  styles.css            Clean modern neutral styling (light/dark surfaces, crisp typography, monospace only for telemetry and raw wire)
+  styles.css            Carbon & Industrial Amber dark styling (8 color tokens, system sans-serif prose, monospace only for telemetry and raw wire)
   app.js                EventSource (SSE) client, live byte/timer counters, Gemtext renderer, raw Gemini wire toggle
 benchmark.py            Reproducible byte measurements comparing Gemini Protocol + AI vs. HTTPS for README.md
 tests/conftest.py       DB isolation fixtures (real-DB hash guard, seeded template, fresh_db), Hypothesis profile
 tests/test_protocol.py  Gemini protocol framing (1024B limit, CRLF, status codes), Gemtext validity, cache TTL, graceful fallback, Hypothesis properties
-requirements.txt        Runtime dependencies (cryptography, ddgs, google-genai, fastapi, uvicorn, httpx)
+requirements.txt        Runtime dependencies (cryptography, ddgs, google-genai, fastapi, uvicorn, httpx, python-dotenv)
 requirements-dev.txt    -r requirements.txt + pytest + hypothesis
 Dockerfile              python:3.12-slim, non-root UID 1000, runs web_app.py bound to 0.0.0.0:$PORT for Render
 .dockerignore           Excludes key.pem, cert.pem, offline_cache.db, server.log, .env, tests/, .kiro/

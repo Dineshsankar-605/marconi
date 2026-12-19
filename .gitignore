@@ -1,9 +1,16 @@
 key.pem
 cert.pem
+*.pem
 offline_cache.db
+offline_cache.db-wal
+offline_cache.db-shm
+offline_cache.legacy-*.db
 server.log
 __pycache__/
 *.pyc
 .env
+.env.*
+.venv/
+venv/
 .pytest_cache/
 .hypothesis/

@@ -4,12 +4,12 @@
     {
       "name": "verify-protocol-on-save",
       "trigger": "PostFileSave",
-      "description": "Runs pytest and Hypothesis property-based tests on save to enforce RFC 1436 framing, ASCII purity, and verified offline pack safety.",
-      "matcher": "(^|[\\\\/])(server|client|seed_cache|demo)\\.py$|(^|[\\\\/])tests[\\\\/][^\\\\/]+\\.py$",
+      "description": "Runs pytest and Hypothesis property tests on save to enforce Gemini protocol framing, Gemtext validity, cache integrity, AI fallback, and the 2G race.",
+      "matcher": "(^|[\\\\/])(server|cache|seed_cache|web_app)\\.py$|(^|[\\\\/])tests[\\\\/][^\\\\/]+\\.py$",
       "action": {
         "type": "command",
         "command": "python -m pytest -v",
-        "timeout": 180
+        "timeout": 300
       }
     }
   ]
