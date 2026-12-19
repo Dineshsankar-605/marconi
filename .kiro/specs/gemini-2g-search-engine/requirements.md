@@ -16,7 +16,7 @@ Behavior that must survive the refactor unchanged:
 | ID | Decision | Why |
 |---|---|---|
 | D1 | The UI uses the **Carbon & Industrial Amber** dark palette from the user request. `tech.md` currently specifies a light neutral palette (`#fafafa`, `#111827`, `#e5e7eb`). Requirement 23 updates the steering docs to match. | The user request is the newer, explicit instruction. |
-| D2 | Every `20 text/gemini` search response ends with one machine-readable footer line `> source: <label>`. | A Gemini header carries only a MIME type, so the server needs an in-protocol way to tell any client whether the answer was a seed pack, cache hit, live AI answer, or fallback snippets. The footer is visible to every Gemini client, keeps the header byte-exact with `tech.md`, and counts toward the 800-byte budget. |
+| D2 | Every `20 text/gemini` search response ends with one machine-readable footer line `> source: <label>`. | A Gemini header carries only a MIME type, so the server needs an in-protocol way to tell any client whether the answer was a seed pack, cache hit, live AI answer, or fallback snippets. The footer is visible to every Gemini client, keeps the header byte-exact with `tech.md`, and counts toward the 1,300-byte budget. |
 | D3 | "Shared token-bucket throttler" means one throttler implementation applied to both race sides with identical parameters, with **one bucket instance per side**. | Each side is measured as if it alone used the link, so the time shown equals "time to load at this speed". The alternative (both sides contend for one bucket) is listed as an open question. |
 | D4 | Both race sides count **downlink application-layer bytes** (Gemini: response header + body; HTTPS: status line + headers + raw body as transferred, including redirects). TLS handshake bytes are excluded on both sides and the UI says so. `benchmark.py` reports TLS handshake bytes separately. | The same layer is counted on both sides, which keeps the comparison fair. |
 | D5 | Fallback snippet answers are **not** cached. After a `429`, the server stops calling Gemini for a cooldown period. | Caching a fallback would block a later real AI answer. The cooldown protects free-tier quota during a rate limit. |
@@ -100,12 +100,14 @@ Behavior that must survive the refactor unchanged:
 
 #### Acceptance Criteria
 
-1. THE Gemini_Server SHALL keep every `text/gemini` response body (including the `> source:` footer) under 800 bytes when UTF-8 encoded.
+1. THE Gemini_Server SHALL keep every `text/gemini` response body (including the `> source:` footer and, when present, the emergency line) under 1,300 bytes when UTF-8 encoded, so that with the header and TLS 1.3 record overhead (~1,353 bytes) a response fits in one 1,460-byte TCP segment.
 2. THE Gemini_Server SHALL emit only Valid_Gemtext, defined as: every line is empty, a heading (`# `, `## `, `### `), a bullet (`* `), a quote (`> `), a link (`=> <URL>` with optional label), a preformatted fence (```` ``` ````), or plain text; preformatted fences are balanced; no line contains HTML tags, Markdown emphasis (`**`, `__`), or `<script`; bullets are flat (no indented or `-`/`•`/numbered bullets); no bare CR characters.
 3. WHEN converting model output to Gemtext, THE Gemini_Server SHALL convert Markdown bullets (`-`, `•`, `1.`) to `* `, clamp headings deeper than `###` to `###`, strip HTML tags and Markdown emphasis, remove control characters other than LF and TAB, collapse runs of blank lines, and close any unclosed preformatted fence.
-4. WHEN the converted Gemtext exceeds the byte budget, THE Gemini_Server SHALL truncate at a line boundary without splitting a UTF-8 character, and keep any open preformatted fence closed.
+4. WHEN the converted Gemtext exceeds the byte budget, THE Gemini_Server SHALL keep whole lines and trim the first line that does not fit back to its last complete sentence, using a word-boundary cut (marked `…`, never splitting a UTF-8 character) only for the first content line or a line longer than the whole budget, and keep any open preformatted fence closed.
 5. WHEN the converted Gemtext does not start with a `# ` heading, THE Gemini_Server SHALL prepend `# <query>` (truncated to fit).
 6. THE Gemini_Server SHALL end every search response body with exactly one footer line `> source: <Source_Label>`, where the label is `seed_pack`, `cache_hit`, `live_ai`, or `fallback_snippet`.
+7. THE Gemini_Server SHALL assemble every search response through `assemble_answer()`: WHEN `is_emergency_query(query)` is true or the answer is an `UNSURE` refusal, it SHALL add the hardcoded `EMERGENCY_NUMBERS_LINE` exactly once, directly above the footer, for every Source_Label, after removing any existing `> Emergency:` line, and SHALL reserve the bytes of both lines before truncation so neither is ever clipped.
+8. WHEN a model replies `UNSURE`, THE Gemini_Server SHALL return the honest refusal without trying another model and SHALL NOT cache it.
 
 ### Requirement 5: AI summarization and model fallback order
 
@@ -128,7 +130,7 @@ Behavior that must survive the refactor unchanged:
 #### Acceptance Criteria
 
 1. WHEN every model attempt ends in an AI_Failure and the web search returned at least one result, THE Gemini_Server SHALL respond `20 text/gemini; charset=utf-8\r\n` with cleaned web snippets formatted as Valid_Gemtext (a `# <query>` heading, one line stating AI is unavailable, and one `* <title>: <snippet>` bullet per result) and label it `fallback_snippet`.
-2. WHEN cleaning snippets, THE Gemini_Server SHALL strip HTML tags and entities, collapse whitespace, remove control characters, and shorten each snippet so the body stays under 800 bytes.
+2. WHEN cleaning snippets, THE Gemini_Server SHALL strip HTML tags and entities, collapse whitespace, remove control characters, and shorten each snippet so the body stays under 1,300 bytes.
 3. IF every model attempt fails, at least one failure was a rate limit (HTTP 429 or `RESOURCE_EXHAUSTED`), and the web search returned no results, THEN THE Gemini_Server SHALL respond `44 <seconds>\r\n`, where `<seconds>` is the remaining cooldown.
 4. IF every model attempt fails with no rate limit and the web search returned no results, THEN THE Gemini_Server SHALL respond `40 Search backend unavailable\r\n`.
 5. WHEN any model returns a rate-limit error, THE Gemini_Server SHALL try the next model in order, and after all models fail with at least one rate limit SHALL skip Gemini calls for a cooldown (the server-provided retry delay if parseable, otherwise 60 seconds).
@@ -161,7 +163,7 @@ Behavior that must survive the refactor unchanged:
 1. WHEN `lookup_cache(query)` is called, THE Cache SHALL first look for a non-expired row whose `query_key` equals the Query_Key of the query (Tier 1).
 2. THE Cache SHALL treat queries that differ only in letter case, Unicode compatibility form, punctuation, or whitespace as the same Tier 1 key.
 3. WHEN Tier 1 misses and the query has at least 2 Keywords, THE Cache SHALL run an FTS5 search restricted to the `normalized_query` column, using each Keyword as a double-quoted term joined with `OR`, ordered by `bm25`, limited to 10 candidates (Tier 2).
-4. THE Cache SHALL accept a Tier 2 candidate only if all of the following hold: the Jaccard similarity of the query Keywords and the candidate Keywords is at least 0.6; both have the same set of numeric tokens; both have the same set of negation words; and both have the same time-sensitivity class (Requirement 9).
+4. THE Cache SHALL accept a Tier 2 candidate only if all of the following hold: every query Keyword is also a candidate Keyword (strict token matching: a query that adds a significant term, such as `what to do in case of a heart attack in the forest` against a cached `what to do in case of a heart attack`, is a miss, while stopword or reordered variants such as `heart attack what to do?` match); the Jaccard similarity of the query Keywords and the candidate Keywords is at least 0.6; both have the same set of numeric tokens; both have the same set of negation words; and both have the same time-sensitivity class (Requirement 9).
 5. WHEN several Tier 2 candidates pass, THE Cache SHALL return the one with the highest Jaccard score, preferring a Seed_Pack on ties, then the most recent `saved_at`.
 6. THE Cache SHALL never return an expired row from either tier.
 7. WHEN the query has fewer than 2 Keywords, THE Cache SHALL skip Tier 2.
@@ -192,7 +194,7 @@ Behavior that must survive the refactor unchanged:
 1. WHEN a query has a non-expired Tier 1 or Tier 2 match, THE Gemini_Server SHALL answer from the Cache without calling DuckDuckGo or Gemini.
 2. WHEN several connections request the same Query_Key concurrently and the Cache misses, THE Gemini_Server SHALL let only one of them call Gemini; the others SHALL wait for it and then re-check the Cache.
 3. THE Cache SHALL refuse to overwrite a Seed_Pack row with a Live_Entry and return `False` from `save_to_cache()` in that case.
-4. THE Cache SHALL refuse to save an empty payload or a payload that is not Valid_Gemtext under 800 bytes.
+4. THE Cache SHALL refuse to save an empty payload, a payload that is not Valid_Gemtext under 1,300 bytes with the footer, or a payload containing a `> source:` or `> Emergency:` line (both are added only at response time).
 
 ### Requirement 11: Showcase seed packs and auto-seeding
 
@@ -201,7 +203,7 @@ Behavior that must survive the refactor unchanged:
 #### Acceptance Criteria
 
 1. THE Seeder SHALL define `SEED_PACKS` with 8 to 10 entries on diverse general-knowledge topics, each a `(query, source_ref, gemtext)` tuple. The maritime packs SHALL be removed.
-2. EACH Seed_Pack payload SHALL be Valid_Gemtext, start with a `# ` heading, and stay under 800 bytes after the longest possible `> source:` footer is appended.
+2. EACH Seed_Pack payload SHALL be Valid_Gemtext, start with a `# ` heading, and stay under 1,300 bytes after the emergency line and the longest possible `> source:` footer are appended.
 3. EACH Seed_Pack query SHALL have a unique Query_Key and SHALL NOT be a Time_Sensitive_Query.
 4. THE Seeder SHALL create the schema through `cache.init_cache()` and write rows through the Cache API with `source_type = 'seed_pack'`.
 5. THE Seeder SHALL provide an idempotent `ensure_seeded()` that inserts missing Seed_Packs without touching Live_Entries, and a `seed_database(reset=False)` that rebuilds the database from scratch only when `reset=True` (`python seed_cache.py --reset`).
@@ -373,7 +375,7 @@ Behavior that must survive the refactor unchanged:
 3. THE tests SHALL make no non-loopback network connections. DDGS, Gemini, and `httpx` calls SHALL be replaced with fakes, and a session fixture SHALL fail any connection attempt to a non-loopback address.
 4. Hypothesis `@given` tests SHALL NOT use function-scoped fixtures; they SHALL get isolation from the `fresh_db()` context manager.
 5. THE tests SHALL cover Gemini framing: the 1024-byte URL limit, missing CRLF, BOM, wrong scheme or host, status codes for every route, body only on `2x`, header length, and a real loopback TLS 1.3 round trip proving TLS 1.3 is negotiated and the server closes after one response.
-6. THE tests SHALL cover Gemtext validity: arbitrary model output converted by the sanitizer is always Valid_Gemtext under the byte budget, and every Seed_Pack and capsule is Valid_Gemtext under 800 bytes.
+6. THE tests SHALL cover Gemtext validity: arbitrary model output converted by the sanitizer is always Valid_Gemtext under the byte budget, and every Seed_Pack and capsule is Valid_Gemtext under 1,300 bytes.
 7. THE tests SHALL cover the cache: Tier 1 normalization variants, Tier 2 acceptance and rejection rules, hostile FTS5 input, cache/FTS consistency, Seed_Pack protection, `clear_live_cache()`, legacy schema migration, and TTL boundaries for seed, evergreen, and time-sensitive entries.
 8. THE tests SHALL cover graceful AI fallback: the exact model order, fallback snippets on every AI_Failure type, `44` on rate limit with no snippets, `40` on other failures with no snippets, the cooldown skipping Gemini, fallback answers not cached, and concurrent identical misses calling Gemini once.
 9. IF a protocol or cache-integrity test fails, THEN the implementation SHALL be fixed; the test SHALL NOT be weakened.

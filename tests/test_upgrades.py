@@ -74,7 +74,7 @@ def install_fake_client(monkeypatch, outcomes):
 
 def test_generation_config_is_tight_and_low_latency():
     config = server.generation_config()
-    assert 180 <= config.max_output_tokens <= 220
+    assert 340 <= config.max_output_tokens <= 360
     assert config.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
     assert not config.thinking_config.include_thoughts
     assert config.thinking_config.thinking_budget is None  # never sent together with a level
@@ -129,15 +129,15 @@ def test_config_rejection_on_every_model_still_degrades_gracefully(fresh_db, mon
 
 
 # ===========================================================================
-# 2. Gemini framing: trailing CRLF inside the 800-byte UTF-8 ceiling
+# 2. Gemini framing: trailing CRLF inside the 1,300-byte UTF-8 ceiling
 # ===========================================================================
 
 MULTIBYTE = ["\u00e9", "\u65e5", "\U0001f30d", "a\u0301", "\u0928\u092e", "x"]
-long_text = st.lists(st.sampled_from(MULTIBYTE + [" ", "\n", "* ", "# ", "> "]), min_size=1, max_size=900).map("".join)
+long_text = st.lists(st.sampled_from(MULTIBYTE + [" ", "\n", "* ", "# ", "> "]), min_size=1, max_size=1500).map("".join)
 
 
 @given(raw=long_text, label=st.sampled_from(cache.SEARCH_LABELS))
-def test_footer_crlf_counts_inside_800_bytes(raw, label):
+def test_footer_crlf_counts_inside_byte_limit(raw, label):
     body = cache.to_gemtext(raw, title="t", max_bytes=server.BODY_BUDGET)
     text = cache.render_answer(body, label)
     data = text.encode("utf-8")
@@ -148,27 +148,32 @@ def test_footer_crlf_counts_inside_800_bytes(raw, label):
     assert cache.split_footer(text) == (body, label)
 
 
+# One byte more than a body may have with the longest footer: it must be re-cut, not sent.
+OVER_LIMIT_BODY_BYTES = cache.GEMTEXT_BYTE_LIMIT - cache.MAX_FOOTER_BYTES + 1  # 1272
+
+
+def legacy_body(unit: str) -> str:
+    head = "# Legacy\n* "
+    body = head + unit * ((OVER_LIMIT_BODY_BYTES - len(head.encode())) // len(unit.encode()))
+    body += "x" * (OVER_LIMIT_BODY_BYTES - len(body.encode()))
+    assert len(body.encode()) == OVER_LIMIT_BODY_BYTES
+    return body
+
+
 @pytest.mark.parametrize("unit", ["\u00e9", "\u65e5", "\U0001f30d"])
 def test_legacy_payload_at_old_limit_is_recut_not_split(unit):
-    # 772 bytes + the old 27-byte footer was 799 (legal); the new 29-byte footer would be 801.
-    head = "# Legacy\n* "
-    filler = unit * ((772 - len(head.encode())) // len(unit.encode()))
-    body = head + filler
-    body += "x" * (772 - len(body.encode()))
-    assert len(body.encode()) == 772
+    body = legacy_body(unit)
     text = cache.render_answer(body, "fallback_snippet")
     data = text.encode("utf-8")
-    assert len(data) < 800 and data.endswith(b"\r\n")
+    assert len(data) < cache.GEMTEXT_BYTE_LIMIT and data.endswith(b"\r\n")
     data.decode("utf-8", errors="strict")
     assert cache.validate_gemtext(text) == []
     assert text.startswith("# Legacy\n* " + unit)
 
 
-def test_legacy_oversized_row_is_served_under_800(fresh_db, monkeypatch):
+def test_legacy_oversized_row_is_served_under_limit(fresh_db, monkeypatch):
     with fresh_db() as path:
-        body = "# Legacy\n* " + "\u65e5" * 253  # 11 + 759 = 770 bytes ... pad to 772
-        body += "xx"
-        assert len(body.encode()) == 772
+        body = legacy_body("\u65e5")
         conn = sqlite3.connect(str(path))
         try:
             key = cache.query_key("river glacier")
@@ -181,7 +186,7 @@ def test_legacy_oversized_row_is_served_under_800(fresh_db, monkeypatch):
         wire = search("river glacier").to_bytes()
     assert wire.startswith(b"20 text/gemini; charset=utf-8\r\n")
     body_bytes = wire.split(b"\r\n", 1)[1]
-    assert len(body_bytes) < 800 and body_bytes.endswith(b"\n> source: seed_pack\r\n")
+    assert len(body_bytes) < cache.GEMTEXT_BYTE_LIMIT and body_bytes.endswith(b"\n> source: seed_pack\r\n")
     body_bytes.decode("utf-8", errors="strict")
 
 
@@ -201,7 +206,7 @@ def test_every_search_label_ends_with_crlf_and_stores_raw_gemtext(fresh_db, fake
     for resp, label in ((seed, "seed_pack"), (live, "live_ai"), (hit, "cache_hit"), (fallback, "fallback_snippet")):
         wire = resp.to_bytes()
         assert wire.endswith(f"\n> source: {label}\r\n".encode()), label
-        assert len(resp.body) < 800
+        assert len(resp.body) < cache.GEMTEXT_BYTE_LIMIT
     assert GOOD_AI_TEXT in payloads
     assert all("> source:" not in p and not p.endswith("\r\n") for p in payloads)
 
@@ -265,7 +270,7 @@ def test_close_variants_still_hit_tier2(fresh_db):
         extended = cache.lookup_cache("river glacier lantern walnut", now=2.0)
     assert reorder is not None and reorder.matched_query == "napoleon army size"
     assert subset is not None and subset.tier == 2 and subset.matched_query == "napoleon army size"
-    assert extended is not None and extended.tier == 2 and extended.matched_query == "river glacier lantern"
+    assert extended is None  # "walnut" is new context the cached answer does not cover
 
 
 def test_bm25_ratio_rejects_matches_carried_by_common_terms(fresh_db):
@@ -285,7 +290,7 @@ def test_bm25_ratio_rejects_matches_carried_by_common_terms(fresh_db):
     ({"a", "b", "x"}, {"a", "b"}, "query adds terms the cached answer does not cover"),
     ({"a", "b", "c", "x", "y"}, {"a", "b", "c"}, "query adds terms the cached answer does not cover"),
     ({"a", "b"}, {"a", "b", "c", "d"}, "low Jaccard similarity"),
-    ({"a", "b", "c", "x"}, {"a", "b", "c"}, None),
+    ({"a", "b", "c", "x"}, {"a", "b", "c"}, "query adds terms the cached answer does not cover"),
     ({"a", "b"}, {"a", "b", "c"}, None),
 ])
 def test_tier2_term_rules(q, c, problem):

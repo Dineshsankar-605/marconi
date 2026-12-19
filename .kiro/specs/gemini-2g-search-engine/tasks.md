@@ -20,7 +20,7 @@ Until task 5.1 rewrites the test suite, the existing `verify-protocol-on-save` h
     - _Requirements: 7.7, 8.2, 9.2, 9.3, 9.5_
   - [x] 2.2 Add the Gemtext helpers
     - `FOOTER_PREFIX`, `SEARCH_LABELS`, `MAX_FOOTER_BYTES`, `validate_gemtext`, `to_gemtext`, `with_footer`, `split_footer`.
-    - `to_gemtext` must truncate on line and UTF-8 boundaries and keep fences balanced.
+    - `to_gemtext` must truncate on line or sentence boundaries (word/UTF-8 fallback only for a single line that cannot fit) and keep fences balanced.
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 4.6_
   - [x] 2.3 Add connection handling and `init_cache`
     - `_connect()` opens, commits or rolls back, and always closes; `_WRITE_LOCK`; `BEGIN IMMEDIATE` for writes; WAL; `busy_timeout`.
@@ -28,7 +28,7 @@ Until task 5.1 rewrites the test suite, the existing `verify-protocol-on-save` h
     - Detect the legacy maritime schema and rename the file (and `-wal`/`-shm`) to `offline_cache.legacy-<UTC timestamp>.db` before creating a fresh database.
     - _Requirements: 7.2, 7.3, 7.4, 7.6_
   - [x] 2.4 Add the write and listing functions
-    - `save_to_cache` with all refusal rules (empty, invalid Gemtext, 800-byte limit, unknown `source_type`, live over seed) and the single-transaction `cache` + `cache_fts` upsert.
+    - `save_to_cache` with all refusal rules (empty, invalid Gemtext, 1,300-byte limit, `> source:` or `> Emergency:` line, unknown `source_type`, live over seed) and the single-transaction `cache` + `cache_fts` upsert.
     - `clear_live_cache`, `get_cached_entries`, `count_seed_packs`.
     - _Requirements: 7.5, 7.8, 9.6, 10.3, 10.4_
   - [x] 2.5 Add `lookup_cache` with Tier 1 and Tier 2
@@ -40,7 +40,7 @@ Until task 5.1 rewrites the test suite, the existing `verify-protocol-on-save` h
 - [x] 3. Rewrite `seed_cache.py`
   - [x] 3.1 Write the showcase packs
     - Replace `MARITIME_PACKS` with `SEED_PACKS`: the 10 topics in the design table, each original Gemtext starting with `# `, under about 700 bytes, with `source_ref` naming the authority used to check the facts.
-    - Check each body with `cache.validate_gemtext` and confirm `len((body + "\n> source: fallback_snippet").encode()) < 800`.
+    - Check each body with `cache.validate_gemtext` and confirm `len(cache.with_footer(body + "\n" + server.EMERGENCY_NUMBERS_LINE, "fallback_snippet").encode()) < 1300`.
     - _Requirements: 11.1, 11.2, 11.3_
   - [x] 3.2 Add the seeding API and CLI
     - `ensure_seeded(db_path=None) -> int`, `seed_database(reset=False, db_path=None) -> int`, `main(argv)` with `--reset`.

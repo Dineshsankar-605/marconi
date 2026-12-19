@@ -34,13 +34,13 @@ SOURCE_TYPES = (SEED_PACK, LIVE_CACHE)
 
 EVERGREEN_TTL = 30 * 24 * 3600  # 2,592,000 s
 TIME_SENSITIVE_TTL = 15 * 60  # 900 s
-GEMTEXT_BYTE_LIMIT = 800  # exclusive upper bound on response body bytes
+# Exclusive upper bound on response body bytes, footer included. 1,300 B body + ~31 B
+# Gemini header + ~22 B TLS 1.3 record overhead is ~1,353 B: one 1,460 B TCP segment.
+GEMTEXT_BYTE_LIMIT = 1300
 TIER2_MIN_JACCARD = 0.6
 TIER2_CANDIDATES = 10
 # Tier 2 precision gates (see _tier2_term_problem and lookup_cache).
 TIER2_MIN_SHARED_TERMS = 2  # significant terms shared by query and candidate
-TIER2_MIN_SHARED_IF_QUERY_EXTENDS = 3  # when the query adds a term the candidate lacks
-TIER2_MAX_EXTRA_QUERY_TERMS = 1
 # Self-normalized BM25: score(query -> row) / score(row's own keywords -> row).
 # Same row and corpus statistics on both sides, so this is the IDF-weighted share
 # of the row's terms that the query matched, independent of corpus size.
@@ -168,6 +168,24 @@ def _is_footer_line(line: str) -> bool:
     return line.strip().casefold().startswith("> source:")
 
 
+# Reserved for the server's hardcoded emergency line, added at response time only.
+NOTICE_PREFIX = "> emergency:"
+
+
+def _is_notice_line(line: str) -> bool:
+    return line.strip().casefold().startswith(NOTICE_PREFIX)
+
+
+def _is_reserved_line(line: str) -> bool:
+    """Lines only the server may write: the source footer and the emergency notice."""
+    return _is_footer_line(line) or _is_notice_line(line)
+
+
+def strip_notice_lines(body: str) -> str:
+    """Drop every ``> Emergency:`` line (model output or a legacy cached row)."""
+    return "\n".join(line for line in body.split("\n") if not _is_notice_line(line))
+
+
 def validate_gemtext(text: str) -> list[str]:
     """Return the list of Gemtext rule violations. An empty list means valid."""
     if not isinstance(text, str):
@@ -273,7 +291,7 @@ def _cut_utf8(text: str, max_bytes: int) -> str:
     return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
 
 
-TITLE_MAX_BYTES = 120  # a long query must not eat the whole 800-byte answer budget
+TITLE_MAX_BYTES = 120  # a long query must not eat the whole answer budget
 
 
 def _clean_title(title: str) -> str:
@@ -289,8 +307,8 @@ def to_gemtext(raw: str, *, title: str, max_bytes: int) -> str:
     """Convert model output (Markdown, HTML, anything) to Valid_Gemtext under ``max_bytes``.
 
     ``max_bytes`` is exclusive: the UTF-8 encoding of the result is always shorter.
-    Lines starting with the reserved ``> source:`` footer prefix are dropped, so model
-    output can never spoof the footer.
+    Lines starting with the reserved ``> source:`` footer or ``> Emergency:`` notice
+    prefixes are dropped, so model output can never spoof either one.
     """
     text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
     text = _SCRIPT_STYLE_RE.sub("", text)
@@ -307,11 +325,11 @@ def to_gemtext(raw: str, *, title: str, max_bytes: int) -> str:
             in_pre = not in_pre
             continue
         if in_pre:
-            if not _is_footer_line(line):
+            if not _is_reserved_line(line):
                 lines.append(_neutralize_script(line))
             continue
         cleaned = _clean_line(line)
-        if _is_footer_line(cleaned):
+        if _is_reserved_line(cleaned):
             continue
         lines.append(cleaned)
     if in_pre:
@@ -346,7 +364,37 @@ def to_gemtext(raw: str, *, title: str, max_bytes: int) -> str:
     return _truncate_lines(collapsed, max_bytes)
 
 
+_SENTENCE_END_RE = re.compile(r"[.!?\u3002\uff01\uff1f](?=\s|$)")
+MIN_CUT_BYTES = 16  # a shorter fragment of a line is not worth sending
+
+
+def _sentence_prefix(line: str, max_bytes: int, prefix: int) -> str | None:
+    """Longest prefix of ``line`` that ends a sentence and fits ``max_bytes``, or None."""
+    room = _cut_utf8(line, max_bytes)
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(room) if m.end() > prefix]
+    return room[: ends[-1]] if ends else None
+
+
+def _word_prefix(line: str, max_bytes: int, prefix: int) -> str | None:
+    """UTF-8-safe cut of ``line`` to ``max_bytes`` - 3, on a word boundary when possible, + "…"."""
+    cut = _cut_utf8(line, max_bytes - 3)
+    head = cut.rsplit(" ", 1)[0] if " " in cut[prefix:] else cut
+    if len(head) >= max(prefix + 1, len(cut) // 2):
+        cut = head
+    cut = cut.rstrip()
+    return cut + "\u2026" if len(cut) > prefix else None
+
+
 def _truncate_lines(lines: list[str], max_bytes: int) -> str:
+    """Keep whole lines while they fit under ``max_bytes`` (exclusive).
+
+    The first line that does not fit is trimmed back to its last complete sentence.
+    Only when that is impossible and the line is the first content line (dropping it
+    would leave a heading-only answer) or is longer than the whole budget on its own,
+    it is cut on a word boundary (or a UTF-8 character boundary) and marked with "…".
+    Otherwise the answer simply ends after the last complete line, so a warning is
+    never chopped mid-word. Links, headings, fences, and preformatted lines are never cut.
+    """
     out: list[str] = []
     size = 0
     in_pre = False
@@ -355,19 +403,17 @@ def _truncate_lines(lines: list[str], max_bytes: int) -> str:
         new_pre = in_pre != (line == "```")
         reserve = 4 if new_pre else 0  # room for a closing "\n```"
         if size + add + reserve >= max_bytes:
-            # Cut an over-long prose/bullet/quote line on a UTF-8 boundary instead of
-            # dropping it, so one long paragraph can't leave a heading-only answer.
-            # Links, headings, fences, and preformatted lines are never cut.
             cuttable = out and not in_pre and line != "```" and not line.startswith(("#", "=>"))
-            avail = max_bytes - 1 - size - 1 - 3  # newline, then "…" (3 bytes)
+            avail = max_bytes - 1 - size - 1  # exclusive limit, then the joining newline
             prefix = 2 if line.startswith(("* ", "> ")) else 0
-            if cuttable and avail - prefix >= 16:
-                cut = _cut_utf8(line, avail)
-                if " " in cut[prefix:] and len(cut.rsplit(" ", 1)[0]) >= max(prefix + 1, len(cut) // 2):
-                    cut = cut.rsplit(" ", 1)[0]
-                cut = cut.rstrip()
-                if len(cut) > prefix:
-                    out.append(cut + "\u2026")
+            if cuttable and avail - prefix >= MIN_CUT_BYTES:
+                cut = _sentence_prefix(line, avail, prefix)
+                has_content = any(o.strip() and not o.startswith("#") for o in out)
+                over_whole_budget = len(line.encode("utf-8")) >= max_bytes
+                if cut is None and (not has_content or over_whole_budget):
+                    cut = _word_prefix(line, avail, prefix)
+                if cut is not None and len(cut.strip()) > prefix:
+                    out.append(cut.rstrip())
             break
         out.append(line)
         size += add
@@ -387,24 +433,36 @@ def _truncate_lines(lines: list[str], max_bytes: int) -> str:
 
 
 def with_footer(body: str, label: str) -> str:
-    """``body`` + ``\\n> source: <label>\\r\\n``. The CRLF counts toward the 800-byte limit."""
+    """``body`` + ``\\n> source: <label>\\r\\n``. The CRLF counts toward the byte limit."""
     if label not in SEARCH_LABELS:
         raise ValueError(f"unknown source label: {label!r}")
     return body.rstrip("\r\n") + "\n" + FOOTER_PREFIX + label + FOOTER_TERMINATOR
 
 
-def render_answer(body: str, label: str) -> str:
-    """Footer-terminated answer guaranteed under ``GEMTEXT_BYTE_LIMIT`` UTF-8 bytes.
+def notice_reserve(notice: str | None) -> int:
+    """UTF-8 bytes a notice line adds above the footer (its newline included)."""
+    return len(("\n" + notice).encode("utf-8")) if notice else 0
 
-    Payloads saved before the footer grew by 2 bytes (the trailing CRLF) can be up to
-    2 bytes too long; those are re-cut on a line / UTF-8 boundary instead of overflowing.
+
+def render_answer(body: str, label: str, notice: str | None = None) -> str:
+    """Assemble a search response body, guaranteed under ``GEMTEXT_BYTE_LIMIT`` UTF-8 bytes.
+
+    Layout: ``body`` / ``notice`` (optional, e.g. the emergency line) / ``> source:``
+    footer + CRLF. Any ``> Emergency:`` line already in ``body`` (a legacy cached row)
+    is removed first, so a notice appears exactly once. If the result would be too
+    long, the bytes of the footer and the notice are reserved first and only ``body``
+    is re-cut (line/sentence-aware), so neither reserved line is ever clipped.
     """
-    text = with_footer(body, label)
+    if notice is not None and ("\n" in notice or "\r" in notice or not _is_notice_line(notice)):
+        raise ValueError("notice must be one '> Emergency:' line")
+    body = strip_notice_lines(str(body).rstrip("\r\n")).rstrip("\n")
+    tail = "\n" + notice if notice else ""
+    text = with_footer(body + tail, label)
     if len(text.encode("utf-8")) < GEMTEXT_BYTE_LIMIT:
         return text
-    budget = GEMTEXT_BYTE_LIMIT - MAX_FOOTER_BYTES
+    budget = GEMTEXT_BYTE_LIMIT - MAX_FOOTER_BYTES - notice_reserve(notice)
     trimmed = to_gemtext(body, title=_first_heading(body) or "Answer", max_bytes=budget)
-    return with_footer(trimmed, label)
+    return with_footer(trimmed + tail, label)
 
 
 def split_footer(body: str) -> tuple[str, str | None]:
@@ -549,9 +607,11 @@ def _payload_problem(payload: str) -> str | None:
     if problems:
         return problems[0]
     if len(payload.encode("utf-8")) + MAX_FOOTER_BYTES >= GEMTEXT_BYTE_LIMIT:
-        return "payload leaves no room for the footer under 800 bytes"
+        return f"payload leaves no room for the footer under {GEMTEXT_BYTE_LIMIT} bytes"
     if any(_is_footer_line(line) for line in payload.split("\n")):
         return "payload contains a '> source:' footer line; footers are added at response time"
+    if any(_is_notice_line(line) for line in payload.split("\n")):
+        return "payload contains a '> Emergency:' line; it is added at response time"
     return None
 
 
@@ -635,8 +695,9 @@ def _tier2_term_problem(q_set: set[str], c_set: set[str]) -> str | None:
     * at least ``TIER2_MIN_SHARED_TERMS`` significant terms in common;
     * no substitution: if each side has a term the other lacks ("napoleon army
       height" vs "napoleon army size"), the question is a different one;
-    * a query may add at most one term to a cached query, and only when at least
-      three terms are shared ("napoleon height army" must not hit "napoleon height");
+    * the query adds no significant term: every non-stopword in the query must be in
+      the cached query, so context such as "heart attack ... in the forest" never
+      gets the generic "heart attack" answer (stopword/reordered variants still hit);
     * Jaccard similarity of the keyword sets at least ``TIER2_MIN_JACCARD``.
     """
     shared = q_set & c_set
@@ -645,8 +706,7 @@ def _tier2_term_problem(q_set: set[str], c_set: set[str]) -> str | None:
     q_extra, c_extra = q_set - c_set, c_set - q_set
     if q_extra and c_extra:
         return "substituted term"
-    if q_extra and (len(q_extra) > TIER2_MAX_EXTRA_QUERY_TERMS
-                    or len(shared) < TIER2_MIN_SHARED_IF_QUERY_EXTENDS):
+    if q_extra:
         return "query adds terms the cached answer does not cover"
     if len(shared) / len(q_set | c_set) < TIER2_MIN_JACCARD:
         return "low Jaccard similarity"

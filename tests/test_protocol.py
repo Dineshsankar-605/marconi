@@ -86,7 +86,8 @@ def assert_search_body(resp: server.GeminiResponse) -> str:
     assert resp.status == 20
     assert resp.meta == server.GEMTEXT_MIME
     text = resp.body.decode("utf-8")  # strict: a split multi-byte character raises
-    assert len(resp.body) < 800  # the trailing CRLF is inside the ceiling
+    assert cache.GEMTEXT_BYTE_LIMIT == 1300
+    assert len(resp.body) < cache.GEMTEXT_BYTE_LIMIT  # the trailing CRLF is inside the ceiling
     assert cache.validate_gemtext(text) == []
     assert text.endswith("\r\n") and not text.endswith("\r\n\r\n"), repr(text[-30:])
     lines = text[:-2].split("\n")
@@ -294,7 +295,8 @@ nasty_text = st.lists(
 ).map("".join)
 
 
-@given(raw=st.one_of(nasty_text, st.text(max_size=3000)), title=st.text(max_size=200), budget=st.integers(64, 800))
+@given(raw=st.one_of(nasty_text, st.text(max_size=3000)), title=st.text(max_size=200),
+       budget=st.integers(64, cache.GEMTEXT_BYTE_LIMIT))
 def test_p5_sanitizer_output_is_valid_gemtext(raw, title, budget):
     out = cache.to_gemtext(raw, title=title, max_bytes=budget)
     assert cache.validate_gemtext(out) == []
@@ -316,7 +318,7 @@ snippet_dicts = st.fixed_dictionaries({
     ai_text=st.one_of(nasty_text, st.text(max_size=4000)),
     snippets=st.lists(snippet_dicts, max_size=3),
 )
-def test_p6_search_bodies_under_800_with_one_footer(fresh_db, fake_backend, kind, seed_index, query, ai_text, snippets):
+def test_p6_search_bodies_under_limit_with_one_footer(fresh_db, fake_backend, kind, seed_index, query, ai_text, snippets):
     if kind == "seed":
         query = SEED_QUERIES[seed_index].upper() + "?"
     gemini = {server.GEMINI_MODELS[0]: ai_text} if kind == "live" else {}
@@ -339,16 +341,16 @@ def test_p19_seed_packs_are_valid():
         assert ref.strip()
         assert body.startswith("# ")
         assert cache.validate_gemtext(body) == [], query
-        longest = cache.with_footer(body, "fallback_snippet")
-        assert len(longest.encode("utf-8")) < 800, query
+        longest = cache.with_footer(body + "\n" + server.EMERGENCY_NUMBERS_LINE, "fallback_snippet")
+        assert len(longest.encode("utf-8")) < cache.GEMTEXT_BYTE_LIMIT, query
         assert cache.validate_gemtext(longest) == []
-        assert "source:" not in body
+        assert "source:" not in body and "> Emergency:" not in body
 
 
 def test_p19_capsules_are_valid(readonly_db):
     for capsule in (server.ROOT_CAPSULE, server.topics_capsule()):
         assert cache.validate_gemtext(capsule) == []
-        assert len(capsule.encode("utf-8")) < 800
+        assert len(capsule.encode("utf-8")) < cache.GEMTEXT_BYTE_LIMIT
 
 
 def test_no_gopher_framing_left():
@@ -376,7 +378,7 @@ def test_p10_tier1_normalization_variants(fresh_db, words, data):
 
 @given(
     words=st.lists(st.sampled_from(VOCAB_A), min_size=2, max_size=5, unique=True),
-    probe_kind=st.sampled_from(["disjoint", "numeric", "negation", "time", "year"]),
+    probe_kind=st.sampled_from(["disjoint", "numeric", "negation", "time", "year", "added_context"]),
     other=st.lists(st.sampled_from(VOCAB_B), min_size=2, max_size=5, unique=True),
     number=st.integers(0, 999),
     extra=st.sampled_from(sorted(cache.NEGATIONS)),
@@ -390,6 +392,8 @@ def test_p11_tier2_never_false_matches(fresh_db, words, probe_kind, other, numbe
         "negation": f"{query} {extra}",
         "time": f"{query} {term}",
         "year": f"{query} {datetime.datetime.now(datetime.timezone.utc).year + 1}",
+        # A new significant term is new context the cached answer does not cover.
+        "added_context": f"{query} {other[0]}",
     }[probe_kind]
     with fresh_db():
         assert cache.save_to_cache(query, f"# {query}\n* answer", now=1000.0)
@@ -399,15 +403,15 @@ def test_p11_tier2_never_false_matches(fresh_db, words, probe_kind, other, numbe
 
 @given(
     words=st.lists(st.sampled_from(VOCAB_A), min_size=3, max_size=5, unique=True),
-    extra=st.sampled_from(VOCAB_B),
-    mode=st.sampled_from(["add", "remove"]),
+    mode=st.sampled_from(["reorder", "remove"]),
     drop=st.integers(0, 4),
     shuffle=st.randoms(use_true_random=False),
 )
-def test_p12_tier2_matches_close_variants(fresh_db, words, extra, mode, drop, shuffle):
+def test_p12_tier2_matches_close_variants(fresh_db, words, mode, drop, shuffle):
+    # Reordered or narrower (subset) probes hit; probes adding a term miss (see P11).
     query = " ".join(words)
-    if mode == "add":
-        probe_words = words + [extra]
+    if mode == "reorder":
+        probe_words = list(words)
     else:
         probe_words = [w for i, w in enumerate(words) if i != drop % len(words)]
     shuffle.shuffle(probe_words)
@@ -537,7 +541,10 @@ def test_save_refusals(fresh_db):
         assert cache.save_to_cache("river glacier", "# t\n<b>html</b>") is False
         assert cache.save_to_cache("river glacier", "# t\n**bold**") is False
         assert cache.save_to_cache("river glacier", "# t\n```\nunclosed") is False
-        assert cache.save_to_cache("river glacier", "# t\n" + "x" * 800) is False
+        assert cache.save_to_cache("river glacier", "# t\n" + "x" * cache.GEMTEXT_BYTE_LIMIT) is False
+        limit_body = "# t\n" + "x" * (cache.GEMTEXT_BYTE_LIMIT - cache.MAX_FOOTER_BYTES - 4)
+        assert cache.save_to_cache("river glacier", limit_body) is False  # footer would reach 1300
+        assert cache.save_to_cache("copper violin", limit_body[:-1]) is True  # 1299 with footer
         assert cache.save_to_cache("river glacier", "# t\n* ok", source_type="other") is False
         assert cache.save_to_cache("???", "# t\n* ok") is False
         assert cache.lookup_cache("river glacier") is None
@@ -625,7 +632,7 @@ def test_live_answer_then_cache_hit(fresh_db, fake_backend):
     with fresh_db() as path, fake_backend(gemini={server.GEMINI_MODELS[0]: GOOD_AI_TEXT}) as fb:
         first = server.search_answer(query)
         second = server.search_answer(query)
-        tier2 = server.search_answer("river glacier lantern walnut")
+        tier2 = server.search_answer("glacier lantern river")  # reordered: Tier 2
         stored = [v[1] for v in cache_rows(path).values() if v[0] == query][0]
     assert assert_search_body(first) == "live_ai"
     assert assert_search_body(second) == "cache_hit"
@@ -1061,7 +1068,7 @@ def test_race_wifi_real_bytes(client, gemini_server, fake_backend, monkeypatch):
     done = {d["side"]: d for n, d in events if n == "done"}
     g, h = done["gemini"], done["https"]
     assert g["status"] == 20 and g["source"] == "seed_pack" and g["tls_version"] == "TLSv1.3"
-    assert g["bytes"] == len(g["raw_wire"].encode("utf-8")) < 800
+    assert g["bytes"] == len(g["raw_wire"].encode("utf-8")) < cache.GEMTEXT_BYTE_LIMIT
     assert h["http_status"] == 200 and h["body_bytes"] == len(WIKI_HTML) and h["redirects"] == 0
     assert h["bytes"] == h["header_bytes"] + h["body_bytes"]
     summary = events[-1][1]
@@ -1115,6 +1122,22 @@ def test_race_offline_opens_no_sockets(client, fresh_db, monkeypatch):
     miss = {d["side"]: d for n, d in miss_events if n == "done"}
     assert miss["gemini"]["source"] == "offline_miss"
     assert miss_events[-1][1]["winner"] == "none"
+
+
+def test_race_offline_cache_answer_gets_emergency_line(client, fresh_db, monkeypatch):
+    async def no_gemini(*args, **kwargs):
+        raise AssertionError("Offline race must not contact the Gemini server")
+
+    monkeypatch.setattr(web_app, "gemini_fetch", no_gemini)
+    mock_https(monkeypatch, lambda request: AssertionError("offline"))
+    with fresh_db():
+        assert cache.save_to_cache("cpr steps", "# CPR\n* Push hard and fast.", source_type=cache.SEED_PACK)
+        _, events = run_race(client, "CPR steps", "offline")
+    done = {d["side"]: d for n, d in events if n == "done"}
+    gemtext = done["gemini"]["gemtext"]
+    assert done["gemini"]["source"] == "seed_pack"
+    assert gemtext.endswith("\n" + server.EMERGENCY_NUMBERS_LINE + "\n> source: seed_pack\r\n")
+    assert gemtext.count("> Emergency:") == 1
 
 
 def test_race_timeout_reports_bytes_so_far(client, gemini_server, fake_backend, monkeypatch):
@@ -1388,9 +1411,9 @@ def test_tier2_not_hidden_by_expired_rows(fresh_db):
         for i in range(cache.TIER2_CANDIDATES + 5):
             assert cache.save_to_cache(f"river glacier lantern harbor orbit w{i}", "# Old\n* stale",
                                        ttl_seconds=10, now=now)
-        assert cache.save_to_cache("river glacier lantern harbor", "# Fresh\n* fresh",
+        assert cache.save_to_cache("river glacier lantern harbor orbit", "# Fresh\n* fresh",
                                    ttl_seconds=10**6, now=now)
-        hit = cache.lookup_cache("river glacier lantern harbor orbit", now=now + 100)
+        hit = cache.lookup_cache("river glacier lantern harbor", now=now + 100)  # subset probe
     assert hit is not None and hit.tier == 2 and hit.payload == "# Fresh\n* fresh"
 
 
@@ -1449,7 +1472,7 @@ def test_utf8_budget_with_multibyte_text(fresh_db, fake_backend, unit):
     ai_text = "# " + unit * 10 + "\n* " + unit * 400 + "\n* " + unit * 50 + "\n" + unit * 400
     with fresh_db() as path, fake_backend(gemini={server.GEMINI_MODELS[0]: ai_text}):
         resp = request(search_url("river glacier"))
-    assert_search_body(resp)  # < 800 bytes, valid Gemtext, exactly one footer
+    assert_search_body(resp)  # < 1300 bytes, valid Gemtext, exactly one footer
     resp.body.decode("utf-8", errors="strict")
     stored = [row[1] for row in cache_rows(path).values() if row[4] == cache.LIVE_CACHE]
     assert stored and all("> source:" not in p for p in stored)
@@ -2120,7 +2143,8 @@ def test_prune_expired_removes_only_expired_non_seed_rows(fresh_db):
         # FTS5 lookups still work after the delete, for both tiers.
         assert cache.lookup_cache("why is the sky blue").source_type == cache.SEED_PACK
         assert cache.lookup_cache("river glacier lantern harbor", now=now).tier == 1
-        assert cache.lookup_cache("river glacier lantern harbor orbit", now=now).tier == 2
+        assert cache.lookup_cache("harbor lantern glacier river", now=now).tier == 2  # reordered
+        assert cache.lookup_cache("river glacier lantern harbor orbit", now=now) is None  # adds a term
         assert cache.lookup_cache("river glacier old", now=now) is None
         assert cache.prune_expired(now=now) == 0  # idempotent
 

@@ -40,7 +40,7 @@ from starlette.background import BackgroundTask
 
 import cache
 import seed_cache
-from server import CERT_FILE, GEMTEXT_MIME
+from server import CERT_FILE, GEMTEXT_MIME, assemble_answer
 from server import PORT as GEMINI_PORT
 
 ROOT = Path(__file__).resolve().parent
@@ -972,7 +972,7 @@ async def race_events(query: str, profile: LinkProfile, request: Request,
             if hit is not None:
                 label = "seed_pack" if hit.source_type == cache.SEED_PACK else "cache_hit"
                 emit("done", {"side": "gemini", "status": 20, "meta": GEMTEXT_MIME, "source": label,
-                              "gemtext": cache.render_answer(hit.payload, label), "raw_wire": None,
+                              "gemtext": assemble_answer(hit.payload, label, query), "raw_wire": None,
                               "bytes": 0, "ttfb_ms": None, "elapsed_ms": t_ms(), "tls_version": None})
             else:
                 emit("done", {"side": "gemini", "status": None, "meta": None, "source": "offline_miss",

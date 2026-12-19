@@ -107,7 +107,7 @@ SEED_PACK = "seed_pack"
 LIVE_CACHE = "live_cache"
 EVERGREEN_TTL = 30 * 24 * 3600    # 2,592,000 s
 TIME_SENSITIVE_TTL = 15 * 60      # 900 s
-GEMTEXT_BYTE_LIMIT = 800          # exclusive upper bound on body bytes
+GEMTEXT_BYTE_LIMIT = 1300         # exclusive upper bound on body bytes (one 1,460 B TCP segment with header + TLS record)
 TIER2_MIN_JACCARD = 0.6
 TIER2_CANDIDATES = 10
 
@@ -168,7 +168,7 @@ def count_seed_packs(db_path: str | None = None) -> int
 **`lookup_cache`.**
 1. Tier 1: `SELECT ... FROM cache WHERE query_key = ?`. Return it as tier 1 if `_is_fresh(row, now)`.
 2. Tier 2, only if `len(keywords(q)) >= 2`: `SELECT c.* FROM cache_fts f JOIN cache c ON c.query_key = f.query_key WHERE cache_fts MATCH ? ORDER BY bm25(cache_fts) LIMIT 10`, with the MATCH expression `normalized_query : ("k1" OR "k2" ...)`. Keywords contain only `\w` characters, so wrapping each in double quotes is always a valid FTS5 string; tokens are additionally stripped of `"` as a defensive step. Any `sqlite3.OperationalError` from FTS5 is caught and treated as a Tier 2 miss.
-3. For each fresh candidate, compute `Q = set(keywords(q))`, `C = set(keywords(candidate.normalized_query))`, and accept only if `|Q ∩ C| / |Q ∪ C| >= 0.6`, `digits(Q) == digits(C)`, `Q ∩ NEGATIONS == C ∩ NEGATIONS`, and `is_time_sensitive(q) == is_time_sensitive(candidate)`.
+3. For each fresh candidate, compute `Q = set(keywords(q))`, `C = set(keywords(candidate.normalized_query))`, and accept only if `|Q ∩ C| >= 2`, `Q - C` is empty (strict token matching: the query adds no significant term, so `heart attack ... in the forest` misses `heart attack` while `heart attack what to do?` hits), `Q` and `C` don't each have a term the other lacks, `|Q ∩ C| / |Q ∪ C| >= 0.6`, the self-normalized BM25 ratio is at least 0.6, `digits(Q) == digits(C)`, `Q ∩ NEGATIONS == C ∩ NEGATIONS`, and `is_time_sensitive(q) == is_time_sensitive(candidate)`.
 4. Pick the best accepted candidate by `(jaccard, source_type == seed_pack, saved_at)` and return it as tier 2.
 
 `_is_fresh(row, now)` is `True` for `seed_pack` rows; otherwise `row.ttl_seconds is not None and now < row.saved_at + row.ttl_seconds`.
@@ -178,17 +178,18 @@ def count_seed_packs(db_path: str | None = None) -> int
 ```python
 FOOTER_PREFIX = "> source: "
 SEARCH_LABELS = ("seed_pack", "cache_hit", "live_ai", "fallback_snippet")
-MAX_FOOTER_BYTES = len(("\n" + FOOTER_PREFIX + "fallback_snippet").encode("utf-8"))  # 27
+MAX_FOOTER_BYTES = len(("\n" + FOOTER_PREFIX + "fallback_snippet" + "\r\n").encode("utf-8"))  # 29
 
 def validate_gemtext(text: str) -> list[str]           # returns a list of violations; [] means valid
 def to_gemtext(raw: str, *, title: str, max_bytes: int) -> str
-def with_footer(body: str, label: str) -> str          # appends "\n> source: <label>"
+def with_footer(body: str, label: str) -> str          # appends "\n> source: <label>\r\n"
+def render_answer(body: str, label: str, notice: str | None = None) -> str  # strips old "> Emergency:" lines, adds notice + footer, re-cuts body only
 def split_footer(body: str) -> tuple[str, str | None]  # used by web_app and tests
 ```
 
 - Line endings in bodies are `\n` (the Gemini spec allows LF or CRLF in Gemtext bodies; the header always ends in CRLF).
 - `validate_gemtext` checks the rules in Requirement 4.2 line by line, tracking preformatted state. Inside a preformatted block, only the "no bare CR" and "no `<script`" rules apply.
-- `to_gemtext` runs, in order: normalize newlines; strip `<script>...</script>` and `<style>...</style>` blocks, then all remaining tags; unescape HTML entities; remove control characters except `\n` and `\t`; per line, convert `-`, `+`, `•`, `·`, and `N.`/`N)` list markers to `* `, flatten indented bullets, clamp `####...` to `### `, ensure a space after `#`, `*`, `>`, and `=>` markers; remove `**`, `__`, and single backticks; collapse 2+ blank lines to one; close an unclosed fence; prepend `# <title>` if the first non-empty line is not `# `; then truncate to `max_bytes` (exclusive) on a line boundary, re-closing a fence if the cut lands inside one. If the first line alone is over budget, it is cut on a UTF-8 character boundary.
+- `to_gemtext` runs, in order: normalize newlines; strip `<script>...</script>` and `<style>...</style>` blocks, then all remaining tags; unescape HTML entities; remove control characters except `\n` and `\t`; per line, convert `-`, `+`, `•`, `·`, and `N.`/`N)` list markers to `* `, flatten indented bullets, clamp `####...` to `### `, ensure a space after `#`, `*`, `>`, and `=>` markers; remove `**`, `__`, and single backticks; collapse 2+ blank lines to one; close an unclosed fence; prepend `# <title>` if the first non-empty line is not `# `; drop reserved `> source:` and `> Emergency:` lines; then truncate to `max_bytes` (exclusive), keeping whole lines and re-closing a fence if the cut lands inside one. The first line that does not fit is trimmed back to its last complete sentence; a word-boundary (or UTF-8 character) cut marked `…` is used only when that is impossible and the line is the first content line or longer than the whole budget. If the heading alone is over budget, it is cut on a UTF-8 character boundary.
 
 ### `server.py`
 
@@ -266,7 +267,9 @@ def start_server(host: str = HOST, port: int = PORT) -> None
 | unexpected exception | `40 Temporary server error` |
 
 **`search_answer`.**
-1. `hit = cache.lookup_cache(q)`. On a hit, respond `20` with `with_footer(hit.payload, "seed_pack" if hit.source_type == "seed_pack" else "cache_hit")`.
+1. `hit = cache.lookup_cache(q)`. On a hit, respond `20` with `assemble_answer(hit.payload, "seed_pack" if hit.source_type == "seed_pack" else "cache_hit", q)`.
+
+**`assemble_answer(body, label, query, *, force_notice=False)`.** The single response-assembly path for every search tier (and `web_app.py`'s Offline race). It calls `cache.render_answer(body, label, notice)` with `notice = EMERGENCY_NUMBERS_LINE` when `force_notice` (refusals) or `is_emergency_query(query)`. Any existing `> Emergency:` line in `body` is stripped first, so the hardcoded line appears exactly once, whole, directly above `> source: <label>\r\n`. If the result would reach `GEMTEXT_BYTE_LIMIT`, the footer and notice bytes are reserved and only the body is re-cut. Stored payloads never contain either line.
 2. Acquire the single-flight lock for `cache.query_key(q)`. The lock registry is a `dict[str, threading.Lock]` guarded by a registry lock, with a reference count so entries are removed when unused.
 3. Re-check the cache inside the lock (another thread may have just saved it).
 4. Call `fetch_web_and_summarize(q)`.
@@ -274,10 +277,10 @@ def start_server(host: str = HOST, port: int = PORT) -> None
 **`fetch_web_and_summarize`.**
 1. `snippets = web_search(q)`.
 2. If `time.monotonic() < _cooldown_until` or `GEMINI_API_KEY` is unset, skip to step 5.
-3. For each model in `GEMINI_MODELS`, call `call_gemini`. On success with non-blank text, run `to_gemtext(text, title=q, max_bytes=GEMTEXT_BYTE_LIMIT - MAX_FOOTER_BYTES)`. If the result passes `validate_gemtext`, save it with `cache.save_to_cache(q, body)` and respond `20` with `with_footer(body, "live_ai")`.
+3. For each model in `GEMINI_MODELS`, call `call_gemini` (`temperature=0.1`, `max_output_tokens=350`, `thinking_level=MINIMAL` with one retry without thinking on HTTP 400). If the reply is `UNSURE` (`is_unsure()`), respond at once with `assemble_answer(refusal_gemtext(q), "live_ai", q, force_notice=True)`: no other model is tried and nothing is cached. Otherwise, on non-blank text, run `to_gemtext(text, title=q, max_bytes=answer_budget(is_emergency_query(q)))`, where the budget is `GEMTEXT_BYTE_LIMIT - MAX_FOOTER_BYTES`, minus the emergency line's bytes for emergency queries. If the result passes `validate_gemtext`, save the raw body with `cache.save_to_cache(q, body)` and respond `20` with `assemble_answer(body, "live_ai", q)`.
 4. Classify each exception: it is a rate limit if `getattr(exc, "code", None) == 429` or the text contains `RESOURCE_EXHAUSTED` or `429`. On a rate limit, try to read a retry delay (a `retryDelay` like `"37s"` in the error details, or `retry in N` in the message) and keep the maximum.
 5. If all models failed and at least one was a rate limit, set `_cooldown_until = now + (parsed delay or DEFAULT_COOLDOWN_SEC)`.
-6. If `snippets` is non-empty, respond `20` with `with_footer(snippets_to_gemtext(...), "fallback_snippet")`. This is not cached.
+6. If `snippets` is non-empty, respond `20` with `assemble_answer(snippets_to_gemtext(...), "fallback_snippet", q)`. This is not cached.
 7. Otherwise respond `44 <ceil(remaining cooldown)>` if rate limited, else `40 Search backend unavailable`.
 
 `_cooldown_until` is a module global guarded by a lock.
@@ -546,9 +549,9 @@ Each property is implemented as a Hypothesis test (unless marked as an example t
 
 **P4: Malformed URLs are rejected.** *For any* URL with a non-`gemini` scheme, a host outside `ALLOWED_HOSTS`, userinfo, a fragment, a port other than 1965, a leading BOM, or invalid UTF-8, the status is `59`. *Validates: 2.4, 2.5.*
 
-**P5: Sanitizer output is valid Gemtext.** *For any* text (including HTML, Markdown, unbalanced fences, control characters, and long multi-byte strings) and any budget from 64 to 800, `to_gemtext(raw, title=q, max_bytes=b)` passes `validate_gemtext`, starts with `# `, and encodes to fewer than `b` bytes. *Validates: 4.1 to 4.5.*
+**P5: Sanitizer output is valid Gemtext.** *For any* text (including HTML, Markdown, unbalanced fences, control characters, and long multi-byte strings) and any budget from 64 to 1,300, `to_gemtext(raw, title=q, max_bytes=b)` passes `validate_gemtext`, starts with `# `, and encodes to fewer than `b` bytes. *Validates: 4.1 to 4.5.*
 
-**P6: Every search body is under 800 bytes with one footer.** *For any* query and any fake backend outcome (cache hit, live AI text of any length, fallback snippets of any length), a `20` search response body is under 800 bytes, is Valid_Gemtext, and its last line is exactly `> source: <label>` with a label from `SEARCH_LABELS`. *Validates: 4.1, 4.6.*
+**P6: Every search body is under 1,300 bytes with one footer.** *For any* query and any fake backend outcome (cache hit, live AI text of any length, fallback snippets of any length), a `20` search response body is under 1,300 bytes, is Valid_Gemtext, and its last line is exactly `> source: <label>` with a label from `SEARCH_LABELS`. *Validates: 4.1, 4.6.*
 
 **P7: Exact model order.** *For any* sequence of per-model outcomes (success, exception, 429, empty text), the models `call_gemini` is invoked with form a prefix of `GEMINI_MODELS` in order, ending at the first success. An example test also asserts `server.GEMINI_MODELS == ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash")`. *Validates: 5.2.*
 
@@ -558,9 +561,9 @@ Each property is implemented as a Hypothesis test (unless marked as an example t
 
 **P10: Tier 1 normalization.** *For any* saved query `q` and any variant produced by changing case, adding punctuation at word boundaries (for example a trailing `?` or a space replaced by `, `), changing the amount or kind of whitespace, or substituting NFKC-compatible characters (for example fullwidth letters), `lookup_cache(variant)` returns the saved payload with `tier == 1`. *Validates: 8.1, 8.2.*
 
-**P11: Tier 2 never false-matches.** *For any* cached query and any probe query whose Keywords share no tokens with it, or differ in numeric tokens, negation words, or time-sensitivity class, `lookup_cache(probe)` does not return that row. *Validates: 8.4.*
+**P11: Tier 2 never false-matches.** *For any* cached query and any probe query whose Keywords share no tokens with it, or differ in numeric tokens, negation words, or time-sensitivity class, or add a significant term the cached query lacks, `lookup_cache(probe)` does not return that row. *Validates: 8.4.*
 
-**P12: Tier 2 matches close variants.** *For any* cached query with at least 3 Keywords, adding one extra non-stop-word token or removing one Keyword (keeping at least 2, and keeping Jaccard ≥ 0.6) still returns the row with `tier == 2`. *Validates: 8.3, 8.5.*
+**P12: Tier 2 matches close variants.** *For any* cached query with at least 3 Keywords, reordering the Keywords or removing one (keeping at least 2, and keeping Jaccard ≥ 0.6) still returns the row with `tier == 2`. Adding a Keyword is a miss (P11). *Validates: 8.3, 8.5.*
 
 **P13: Hostile input never raises.** *For any* text built from FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`, `*`, `"`, `(`, `)`, `:`, `^`), NUL bytes, and arbitrary Unicode, `lookup_cache` and `save_to_cache` return without raising. *Validates: 8.9.*
 
@@ -574,7 +577,7 @@ Each property is implemented as a Hypothesis test (unless marked as an example t
 
 **P18: No duplicate Gemini calls.** *For any* successful live answer for `q`, repeated `search_answer(variant)` calls within the TTL (variants from P10) call neither `web_search` nor `call_gemini`. An example test starts 8 threads calling `search_answer(q)` at once on a cold cache and asserts `call_gemini` was called once. *Validates: 10.1, 10.2.*
 
-**P19: Seed packs and capsules are valid.** Example tests: `SEED_PACKS` has 8 to 10 entries with unique Query_Keys; no seed query is time-sensitive; every pack body plus the longest footer is Valid_Gemtext under 800 bytes; `ROOT_CAPSULE` and `topics_capsule()` are Valid_Gemtext under 800 bytes. *Validates: 4.1, 11.1 to 11.3, 3.5, 3.6.*
+**P19: Seed packs and capsules are valid.** Example tests: `SEED_PACKS` has 8 to 10 entries with unique Query_Keys; no seed query is time-sensitive; every pack body plus the emergency line and the longest footer is Valid_Gemtext under 1,300 bytes; `ROOT_CAPSULE` and `topics_capsule()` are Valid_Gemtext under 1,300 bytes. *Validates: 4.1, 11.1 to 11.3, 3.5, 3.6.*
 
 **P20: Loopback TLS round trip.** Example test: `serve()` runs in a thread on `127.0.0.1:0` with certificates generated into a temp folder; a client using `ssl.create_default_context(cafile=temp_cert)` gets `version() == "TLSv1.3"`; `/ping` returns `20 text/plain; charset=utf-8\r\nPONG`; after the response the next `recv` returns `b""`; a client limited to `maximum_version = TLSv1_2` fails the handshake. *Validates: 1.2, 1.5, 3.4, 3.7.*
 

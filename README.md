@@ -24,7 +24,7 @@ Billions of people still reach the internet over 2G, congested 3G, satellite, or
 Most questions don't need that page. They need a few facts. This project answers with only the facts, in a format small enough to load in a couple of seconds on a slow link:
 
 - **The Gemini protocol** has a one-line request, a two-digit status header, no cookies, no scripts, and one request per connection. The whole exchange is a few hundred bytes plus the TLS handshake.
-- **Gemini AI** turns live web search results into a Gemtext summary under 800 bytes.
+- **Gemini AI** turns live web search results into a Gemtext summary under 1,300 bytes, small enough to fit in one TCP segment.
 - **A SQLite cache** answers repeated and near-identical questions locally, so the AI is never asked the same question twice within a cache period.
 
 ## How it works
@@ -41,21 +41,23 @@ Most questions don't need that page. They need a few facts. This project answers
    | anything else | `51 Not found` |
    | malformed, oversized, wrong scheme or host | `59 Bad request` |
 
-2. **Search answers.** On a cache miss, the server runs a DuckDuckGo search (3 results) and asks Gemini to summarize it as Gemtext. Models are tried in a fixed order: `gemini-3.5-flash-lite`, then `gemini-3.8-flash`, then `gemini-3.6-flash`. Model output is cleaned into valid Gemtext under 800 bytes: Markdown bullets become `* `, deep headings are capped at `###`, and HTML and emphasis are removed.
+2. **Search answers.** On a cache miss, the server runs a DuckDuckGo search (3 results) and asks Gemini to summarize it as Gemtext. Models are tried in a fixed order: `gemini-3.5-flash-lite`, then `gemini-3.8-flash`, then `gemini-3.6-flash`. Generation uses `temperature=0.1`. Model output is cleaned into valid Gemtext under 1,300 bytes: Markdown bullets become `* `, deep headings are capped at `###`, and HTML and emphasis are removed. When an answer is too long it is cut back to the last complete line or sentence. A word-boundary cut (marked `…`) is used only when a single line is longer than the space left for the whole answer.
 
 3. **Graceful fallback.** If every model fails, times out, or is rate limited, the server answers with cleaned web snippets instead. After a `429`, it stops calling Gemini for the cooldown period the API asks for (60 seconds if it doesn't say). With no snippets either, it returns `44 <seconds>` during a rate limit and `40 Search backend unavailable` otherwise. Fallback answers are never cached, so a real AI answer can replace them later.
 
 4. **Two-tier cache (`cache.py`).**
    - **Tier 1:** exact match after normalization (Unicode NFKC, case folding, punctuation and whitespace removed). `Why is the sky blue?` and `why is the SKY blue` share one entry.
-   - **Tier 2:** an FTS5 keyword search with strict guards. A match needs at least 60% keyword overlap and must have the same numbers, the same negation words, and the same time sensitivity. `gps work` will not match `gps work 2027` or `gps not work`.
+   - **Tier 2:** an FTS5 keyword search with strict guards. A match needs at least 60% keyword overlap and must have the same numbers, the same negation words, and the same time sensitivity. `gps work` will not match `gps work 2027` or `gps not work`. A query may not add a significant (non-stopword) term the cached question lacks, so `what to do in case of a heart attack in the forest` misses the cached `what to do in case of a heart attack`, while `heart attack what to do?` still hits it.
    - **Smart TTL:** time-sensitive questions (weather, prices, news, scores, `today`, the current year, and similar) expire after 15 minutes. Everything else lasts 30 days. Showcase entries never expire.
    - Concurrent identical misses wait for one Gemini call instead of each making their own.
 
 5. **Source footer.** Every search answer ends with one line such as `> source: seed_pack`. Possible values are `seed_pack`, `cache_hit`, `live_ai`, and `fallback_snippet`. The footer is added when the response is sent, never stored, so a cached answer is always reported as a cache hit.
 
-6. **Showcase entries (`seed_cache.py`).** Ten hand-written general-knowledge answers (photosynthesis, GPS, vaccines, TLS, compound interest, and others) are loaded on every startup. A fresh container always has instant demo answers.
+6. **Safety guardrails.** The prompt tells the model to reply only `UNSURE` when it is not confident, or when the question asks for local phone numbers, exact drug doses, or real-time local facts. An `UNSURE` reply becomes an honest "cannot answer reliably" message and is never cached. For emergency queries (a word-boundary keyword and symptom list: `heart attack`, `chest pain`, `not breathing`, `anaphylaxis`, `snakebite`, and others) and on every refusal, the hardcoded line `> Emergency: Dial 112 (Global/IN/EU), 911 (US/CA), 999 (UK), 000 (AU).` is added directly above the footer. Like the footer, it is added at response time for every source (showcase, cache hit, live AI, snippets), never stored, and its bytes are reserved before truncation so it is never cut.
 
-7. **Web bridge (`web_app.py`).** A FastAPI app that seeds the cache, starts and supervises `server.py`, serves the UI from `static/`, and exposes three endpoints. It talks to the Gemini server only as a real TLS 1.3 Gemini client that trusts the server's own certificate.
+7. **Showcase entries (`seed_cache.py`).** Ten hand-written general-knowledge answers (photosynthesis, GPS, vaccines, TLS, compound interest, and others) are loaded on every startup. A fresh container always has instant demo answers.
+
+8. **Web bridge (`web_app.py`).** A FastAPI app that seeds the cache, starts and supervises `server.py`, serves the UI from `static/`, and exposes three endpoints. It talks to the Gemini server only as a real TLS 1.3 Gemini client that trusts the server's own certificate.
 
    | Endpoint | Purpose |
    |---|---|
@@ -134,22 +136,22 @@ From `python benchmark.py` (in-memory TLS 1.3 with throwaway certificates; the r
 |---|---:|---:|---:|---:|
 | Gemini request (URL + CRLF) | 55 | 0.01 s | 0.05 s | 0.18 s |
 | `20` response header | 31 | 0.01 s | 0.03 s | 0.10 s |
-| Root capsule response | 271 | 0.05 s | 0.23 s | 0.90 s |
+| Root capsule response | 291 | 0.06 s | 0.24 s | 0.97 s |
 | Showcase response (smallest) | 454 | 0.09 s | 0.38 s | 1.51 s |
 | Showcase response (largest) | 562 | 0.11 s | 0.47 s | 1.87 s |
 | All 10 showcase responses combined | 5,161 | 1.03 s | 4.30 s | 17.20 s |
 | TLS 1.3 handshake, ECDSA P-256 certificate | 3,866 | 0.77 s | 3.22 s | 12.89 s |
 | TLS 1.3 handshake, RSA-2048 certificate | 4,448 | 0.89 s | 3.71 s | 14.83 s |
 | Full Gemini fetch over TLS 1.3 (ECDSA) | 4,484 | 0.90 s | 3.74 s | 14.95 s |
-| HTTPS fetch of the same 488 B payload (ECDSA, typical HTTP/1.1 headers) | 5,039 | 1.01 s | 4.20 s | 16.80 s |
-| HTTPS Wikipedia search page (headers + compressed body, no TLS) | 48,820 | 9.76 s | 40.68 s | 162.73 s |
+| HTTPS fetch of the same 488 B payload (ECDSA, typical HTTP/1.1 headers) | 5,037 | 1.01 s | 4.20 s | 16.79 s |
+| HTTPS Wikipedia search page (headers + compressed body, no TLS) | 48,845 | 9.77 s | 40.70 s | 162.82 s |
 
-The TLS handshake is most of the cost of a Gemini fetch, which is why the server uses a small ECDSA P-256 certificate. Search responses end with `\r\n` after the `> source:` line; those 2 bytes are counted inside the 800-byte limit.
+The TLS handshake is most of the cost of a Gemini fetch, which is why the server uses a small ECDSA P-256 certificate. Search response bodies are capped at 1,300 UTF-8 bytes, including the `> source:` line, its trailing `\r\n`, and the emergency line when present. With the 31-byte `20` header and about 22 bytes of TLS 1.3 record overhead, that is about 1,353 bytes, which fits in one 1,460-byte Ethernet TCP segment.
 
 Protocol vs payload, for `why is the sky blue`:
 
-* Protocol overhead: the Gemini fetch is 4,484 B. HTTPS carrying the identical Gemtext body is 5,039 B. The protocol alone saves 555 B (11%).
-* Content size: the Wikipedia HTML response is 48,820 B. The same-payload HTTPS response is 770 B. The minimal payload saves 48,050 B (98%).
+* Protocol overhead: the Gemini fetch is 4,484 B. HTTPS carrying the identical Gemtext body is 5,037 B. The protocol alone saves 553 B (11%).
+* Content size: the Wikipedia HTML response is 48,845 B. The same-payload HTTPS response is 770 B. The minimal payload saves 48,075 B (98%).
 
 The HTTPS rows were measured with `python benchmark.py --https` on 2026-12-19. The same-payload headers are a modeled, typical nginx-style set (see `PLAIN_HTTP_*_HEADERS` in `benchmark.py`).
 
@@ -216,8 +218,9 @@ python -m pytest
 The suite uses pytest and Hypothesis property-based tests and takes about two minutes. It covers:
 
 - **Gemini framing:** the 1024-byte URL limit, missing CRLF, BOM and invalid UTF-8, wrong scheme, host, port, userinfo or fragment, every route and status code, body only on `20`, and a real loopback TLS 1.3 round trip that proves TLS 1.2 is refused and the server sends `close_notify`.
-- **Gemtext:** any model output, including HTML, Markdown, broken code fences, and control characters, becomes valid Gemtext under the byte budget. Every search response is under 800 bytes with exactly one source footer.
+- **Gemtext:** any model output, including HTML, Markdown, broken code fences, and control characters, becomes valid Gemtext under the byte budget. Every search response is under 1,300 bytes with exactly one source footer, and truncation ends on a complete line or sentence.
 - **Cache:** normalization variants, Tier 2 acceptance and rejection rules, hostile FTS5 input, cache and index consistency, protected showcase entries, TTL boundaries, and migration of an old database schema.
+- **Safety:** `temperature=0.1`, `UNSURE` refusals that are never cached, the emergency keyword and symptom detector (and its lookalikes), and the emergency line appearing exactly once and whole above the footer on every source, including old cached rows that already contain one.
 - **AI fallback:** the exact model order, fallback for every failure type, `44` and `40` responses, the rate-limit cooldown, fallback answers never cached, and 8 concurrent identical misses making a single Gemini call.
 - **Web app and race:** the token bucket rate bound, round-trip delays, security headers, input validation, real races against a loopback Gemini server with mocked HTTPS, the 30-second timeout, the DuckDuckGo fallback, the Offline profile opening no connections, and the UI color palette.
 
